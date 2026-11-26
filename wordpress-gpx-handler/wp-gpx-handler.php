@@ -129,7 +129,37 @@ function gpx_form_add_admin_menu() {
     );
 }
 
-// 5. Handle GPX File Download
+// Shared helper to stream a GPX submission as a file download
+function gpx_form_stream_download( $submission, $id ) {
+    if ( ! $submission ) {
+        wp_die( 'GPX submission not found.' );
+    }
+
+    $filename = sanitize_file_name( $submission->track_name );
+    if ( empty( $filename ) ) {
+        $filename = 'track-' . $id;
+    }
+    if ( ! preg_match( '/\.gpx$/i', $filename ) ) {
+        $filename .= '.gpx';
+    }
+
+    if ( ob_get_level() ) {
+        ob_end_clean();
+    }
+
+    header( 'Content-Description: File Transfer' );
+    header( 'Content-Type: application/gpx+xml; charset=utf-8' );
+    header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+    header( 'Expires: 0' );
+    header( 'Cache-Control: must-revalidate, post-check=0, pre-check=0' );
+    header( 'Pragma: public' );
+    header( 'Content-Length: ' . strlen( $submission->gpx_data ) );
+
+    echo $submission->gpx_data;
+    exit;
+}
+
+// 5. Handle GPX File Download (Admin)
 add_action( 'admin_init', 'gpx_form_handle_download' );
 function gpx_form_handle_download() {
     if ( isset( $_GET['page'] ) && $_GET['page'] === 'gpx-submissions' && isset( $_GET['action'] ) && $_GET['action'] === 'download' && isset( $_GET['id'] ) ) {
@@ -145,33 +175,27 @@ function gpx_form_handle_download() {
 
         $submission = $wpdb->get_row( $wpdb->prepare( "SELECT track_name, gpx_data FROM $table_name WHERE id = %d", $id ) );
 
-        if ( $submission ) {
-            $filename = sanitize_file_name( $submission->track_name );
-            if ( empty( $filename ) ) {
-                $filename = 'track-' . $id;
-            }
-            if ( ! preg_match( '/\.gpx$/i', $filename ) ) {
-                $filename .= '.gpx';
-            }
-
-            if ( ob_get_level() ) {
-                ob_end_clean();
-            }
-
-            header( 'Content-Description: File Transfer' );
-            header( 'Content-Type: application/gpx+xml; charset=utf-8' );
-            header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
-            header( 'Expires: 0' );
-            header( 'Cache-Control: must-revalidate, post-check=0, pre-check=0' );
-            header( 'Pragma: public' );
-            header( 'Content-Length: ' . strlen( $submission->gpx_data ) );
-
-            echo $submission->gpx_data;
-            exit;
-        } else {
-            wp_die( 'GPX submission not found.' );
-        }
+        gpx_form_stream_download( $submission, $id );
     }
+}
+
+// Handle Public Front-End GPX File Download
+add_action( 'init', 'gpx_form_handle_public_download' );
+function gpx_form_handle_public_download() {
+    if ( ! isset( $_GET['gpx_download'] ) ) {
+        return;
+    }
+
+    $id = absint( $_GET['gpx_download'] );
+    if ( ! $id ) {
+        wp_die( 'Invalid GPX submission ID.' );
+    }
+
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'gpx_form_submissions';
+    $submission = $wpdb->get_row( $wpdb->prepare( "SELECT track_name, gpx_data FROM $table_name WHERE id = %d", $id ) );
+
+    gpx_form_stream_download( $submission, $id );
 }
 
 // 6. Render Admin Table Panel with Delete Capability
@@ -244,5 +268,152 @@ function gpx_form_admin_page() {
         </table>
     </div>
     <?php
+}
+
+/**
+ * Calculate great-circle distance in kilometers between two coordinates.
+ */
+function gpx_form_haversine_km( $lat1, $lon1, $lat2, $lon2 ) {
+    $earth_radius_km = 6371.0;
+    $d_lat           = deg2rad( $lat2 - $lat1 );
+    $d_lon           = deg2rad( $lon2 - $lon1 );
+
+    $a = sin( $d_lat / 2 ) * sin( $d_lat / 2 )
+       + cos( deg2rad( $lat1 ) ) * cos( deg2rad( $lat2 ) )
+       * sin( $d_lon / 2 ) * sin( $d_lon / 2 );
+
+    $c = 2 * atan2( sqrt( $a ), sqrt( 1 - $a ) );
+    return $earth_radius_km * $c;
+}
+
+/**
+ * Sum sequential Haversine distances across a DOMNodeList of GPX point elements.
+ */
+function gpx_form_sum_point_series_km( $points ) {
+    $distance_km = 0.0;
+    $prev_lat    = null;
+    $prev_lon    = null;
+
+    foreach ( $points as $pt ) {
+        if ( ! $pt->hasAttribute( 'lat' ) || ! $pt->hasAttribute( 'lon' ) ) {
+            continue;
+        }
+
+        $lat_raw = $pt->getAttribute( 'lat' );
+        $lon_raw = $pt->getAttribute( 'lon' );
+        if ( ! is_numeric( $lat_raw ) || ! is_numeric( $lon_raw ) ) {
+            continue;
+        }
+
+        $lat = (float) $lat_raw;
+        $lon = (float) $lon_raw;
+
+        if ( $prev_lat !== null && $prev_lon !== null ) {
+            $distance_km += gpx_form_haversine_km( $prev_lat, $prev_lon, $lat, $lon );
+        }
+
+        $prev_lat = $lat;
+        $prev_lon = $lon;
+    }
+
+    return $distance_km;
+}
+
+/**
+ * Parse GPX XML content and calculate total track (or route) distance in km.
+ * Returns null if XML cannot be parsed.
+ */
+function gpx_form_calculate_distance_km( $gpx_data ) {
+    if ( empty( $gpx_data ) || ! is_string( $gpx_data ) ) {
+        return null;
+    }
+
+    $prev_errors = libxml_use_internal_errors( true );
+    $dom         = new DOMDocument();
+    $loaded      = $dom->loadXML( $gpx_data, LIBXML_NONET );
+    libxml_clear_errors();
+    libxml_use_internal_errors( $prev_errors );
+
+    if ( ! $loaded ) {
+        return null;
+    }
+
+    $total_km   = 0.0;
+    $segments   = $dom->getElementsByTagNameNS( '*', 'trkseg' );
+
+    if ( $segments->length > 0 ) {
+        foreach ( $segments as $seg ) {
+            $total_km += gpx_form_sum_point_series_km( $seg->getElementsByTagNameNS( '*', 'trkpt' ) );
+        }
+        return $total_km;
+    }
+
+    // Fallback to routes (<rte>/<rtept>) if no track segments exist.
+    $routes = $dom->getElementsByTagNameNS( '*', 'rte' );
+    foreach ( $routes as $rte ) {
+        $total_km += gpx_form_sum_point_series_km( $rte->getElementsByTagNameNS( '*', 'rtept' ) );
+    }
+
+    return $total_km;
+}
+
+// 7. Create the Shortcode for the Front-End GPX List [gpx_tracks_list]
+add_shortcode( 'gpx_tracks_list', 'gpx_form_list_shortcode' );
+function gpx_form_list_shortcode( $atts ) {
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'gpx_form_submissions';
+
+    $atts = shortcode_atts(
+        array(
+            'unit' => 'km',
+        ),
+        $atts,
+        'gpx_tracks_list'
+    );
+
+    $use_miles = strtolower( trim( $atts['unit'] ) ) === 'mi';
+    $results   = $wpdb->get_results( "SELECT id, track_name, gpx_data FROM $table_name ORDER BY time DESC" );
+
+    ob_start();
+    if ( empty( $results ) ) {
+        echo '<p>No GPX files found.</p>';
+        return ob_get_clean();
+    }
+    ?>
+    <table class="gpx-tracks-list" style="width: 100%; border-collapse: collapse; margin: 20px 0;">
+        <thead>
+            <tr>
+                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Track Name</th>
+                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Distance</th>
+                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Download</th>
+            </tr>
+        </thead>
+        <tbody>
+            <?php foreach ( $results as $row ) : ?>
+                <?php
+                $distance_km = gpx_form_calculate_distance_km( $row->gpx_data );
+                if ( $distance_km === null ) {
+                    $distance_display = 'N/A';
+                } elseif ( $use_miles ) {
+                    $distance_display = number_format_i18n( $distance_km * 0.621371, 2 ) . ' mi';
+                } else {
+                    $distance_display = number_format_i18n( $distance_km, 2 ) . ' km';
+                }
+
+                $track_title  = ! empty( $row->track_name ) ? $row->track_name : 'Track #' . $row->id;
+                $download_url = add_query_arg( 'gpx_download', $row->id, home_url( '/' ) );
+                ?>
+                <tr>
+                    <td style="padding: 10px; border-bottom: 1px solid #eee;"><?php echo esc_html( $track_title ); ?></td>
+                    <td style="padding: 10px; border-bottom: 1px solid #eee;"><?php echo esc_html( $distance_display ); ?></td>
+                    <td style="padding: 10px; border-bottom: 1px solid #eee;">
+                        <a href="<?php echo esc_url( $download_url ); ?>" class="button gpx-download-link">Download GPX</a>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+        </tbody>
+    </table>
+    <?php
+    return ob_get_clean();
 }
 
