@@ -66,7 +66,7 @@ def get_jfile_data(jfile):
     print(f"Error: Failed to decode JSON from '{filename}'.")
     return None
 
-def get_exif_data()
+def get_exif_data():
 
 ## Main work here
 current_dir = Path.cwd()
