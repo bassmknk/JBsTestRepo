@@ -79,3 +79,48 @@ Verification Performed
     sorting with `aria-sort` attributes.
 - Note: Live WordPress database execution and HTTP download header streaming
   were not run in this environment.
+==============================
+
+* Changes Nov 30th 2026:
+
+> add ability to upload gpx files from admin panel
+○ Thought for 31.0s (Syntax checks confirm the primary script parses correc...)
+● Explored 1 file (wp-gpx-handler.php)
+● Edited 1 file (wp-gpx-handler.php)
+● Ran (php -l /home/bassmknk/dev/Google/AntiGrav/wp-gpx-handler.php && php...)
+● Explored 1 file (wp-gpx-handler.php) (ctrl+o to expand)
+
+  Added the ability to upload .gpx files directly from the admin panel in
+  wp-gpx-handler.php.
+  Changes
+
+  1. Shared GPX Upload & Validation Helper (Lines 72–146)
+      • Extracted gpx_form_save_submission( $name, $track_name, $email, $file
+      ) to validate upload errors, .gpx extension, file reading, and $wpdb-
+      >insert() in one shared code path used by both
+      gpx_form_process_submission() (front-end shortcode) and
+      gpx_form_admin_page().
+  2. Admin Panel Upload Form & Handler (Lines 325–351, Lines 392–418)
+      • Added an Upload GPX File card above the submissions table with fields
+      for Track Name (optional; defaults to the uploaded filename without .
+      gpx), Submitter's Name (prefilled from wp_get_current_user()-
+      >display_name), Email (prefilled from wp_get_current_user()-
+      >user_email), and GPX File (.gpx).
+      • Protected the upload handler with current_user_can( 'manage_options'
+      ) and check_admin_referer( 'gpx_admin_upload_action', 'gpx_admin_nonce'
+      ), displaying WordPress notice-success / notice-error feedback notices.
+
+
+  Verification
+
+  • php -l /home/bassmknk/dev/Google/AntiGrav/wp-gpx-handler.php passed with
+  no syntax errors.
+  • Executed a PHP CLI test with stubbed WordPress helpers and a mocked $wpdb
+  verifying prefilled user fields in the admin upload form, .gpx upload
+  insertion with blank-track-name filename fallback and notice-success,
+  rejection of non-.gpx files with notice-error, and front-end
+  gpx_form_process_submission() compatibility. (Live WordPress database and
+  browser multipart upload were not run in this environment.)
+
+==============================
+

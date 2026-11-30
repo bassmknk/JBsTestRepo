@@ -69,50 +69,80 @@ function gpx_form_render_shortcode() {
 }
 
 // 3. Process Form and Save GPX Content to DB
-function gpx_form_process_submission() {
+function gpx_form_save_submission( $name, $track_name, $email, $file ) {
     global $wpdb;
     $table_name = $wpdb->prefix . 'gpx_form_submissions';
 
-    $name        = sanitize_text_field( $_POST['gpx_name'] );
-    $track_name  = sanitize_text_field( $_POST['gpx_track_name'] );
-    $email       = sanitize_email( $_POST['gpx_email'] );
-
-    if ( ! empty( $_FILES['gpx_file']['name'] ) ) {
-        $file = $_FILES['gpx_file'];
-
-        // Validate extension
-        $ext = pathinfo( $file['name'], PATHINFO_EXTENSION );
-        if ( strtolower( $ext ) !== 'gpx' ) {
-            echo '<div style="color:red;">Error: Only .gpx files are allowed.</div>';
-            return;
-        }
-
-        // Read file contents safely as text
-        $gpx_content = file_get_contents( $file['tmp_name'] );
-        
-        if ( $gpx_content === false ) {
-            echo '<div style="color:red;">Error reading file.</div>';
-            return;
-        }
-
-        // Store into database
-        $inserted = $wpdb->insert(
-            $table_name,
-            array(
-                'name' => $name,
-                'track_name' => $track_name,
-                'email' => $email,
-                'gpx_data' => $gpx_content // Saves full XML text structure
-            ),
-            array( '%s', '%s', '%s', '%s' )
+    if ( empty( $file ) || empty( $file['name'] ) || empty( $file['tmp_name'] ) ) {
+        return array(
+            'success' => false,
+            'message' => 'Error: Please select a .gpx file to upload.',
         );
-
-        if ( $inserted ) {
-            echo '<div style="color:green;">Form submitted and GPX data stored successfully!</div>';
-        } else {
-            echo '<div style="color:red;">Database insertion failed.</div>';
-        }
     }
+
+    if ( isset( $file['error'] ) && (int) $file['error'] !== UPLOAD_ERR_OK ) {
+        return array(
+            'success' => false,
+            'message' => 'Error uploading file (code ' . (int) $file['error'] . ').',
+        );
+    }
+
+    // Validate extension
+    $ext = pathinfo( $file['name'], PATHINFO_EXTENSION );
+    if ( strtolower( $ext ) !== 'gpx' ) {
+        return array(
+            'success' => false,
+            'message' => 'Error: Only .gpx files are allowed.',
+        );
+    }
+
+    // Read file contents safely as text
+    $gpx_content = file_get_contents( $file['tmp_name'] );
+    if ( $gpx_content === false ) {
+        return array(
+            'success' => false,
+            'message' => 'Error reading file.',
+        );
+    }
+
+    // Store into database
+    $inserted = $wpdb->insert(
+        $table_name,
+        array(
+            'name'       => $name,
+            'track_name' => $track_name,
+            'email'      => $email,
+            'gpx_data'   => $gpx_content, // Saves full XML text structure
+        ),
+        array( '%s', '%s', '%s', '%s' )
+    );
+
+    if ( $inserted ) {
+        return array(
+            'success' => true,
+            'message' => 'GPX data uploaded and stored successfully!',
+        );
+    }
+
+    return array(
+        'success' => false,
+        'message' => 'Database insertion failed.',
+    );
+}
+
+function gpx_form_process_submission() {
+    $name       = isset( $_POST['gpx_name'] ) ? sanitize_text_field( wp_unslash( $_POST['gpx_name'] ) ) : '';
+    $track_name = isset( $_POST['gpx_track_name'] ) ? sanitize_text_field( wp_unslash( $_POST['gpx_track_name'] ) ) : '';
+    $email      = isset( $_POST['gpx_email'] ) ? sanitize_email( wp_unslash( $_POST['gpx_email'] ) ) : '';
+    $file       = isset( $_FILES['gpx_file'] ) ? $_FILES['gpx_file'] : array();
+
+    if ( empty( $file['name'] ) ) {
+        return;
+    }
+
+    $result = gpx_form_save_submission( $name, $track_name, $email, $file );
+    $color  = $result['success'] ? 'green' : 'red';
+    echo '<div style="color:' . esc_attr( $color ) . ';">' . esc_html( $result['message'] ) . '</div>';
 }
 
 // 4. Create the Admin Menu Link
@@ -287,10 +317,38 @@ function gpx_form_render_sortable_header( $column_key, $label, $current_orderby,
     <?php
 }
 
-// 6. Render Admin Table Panel with Delete Capability
+// 6. Render Admin Table Panel with Upload & Delete Capability
 function gpx_form_admin_page() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'gpx_form_submissions';
+
+    // Handle Admin Upload Action
+    if ( isset( $_POST['gpx_admin_upload'] ) ) {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( 'Unauthorized user' );
+        }
+        check_admin_referer( 'gpx_admin_upload_action', 'gpx_admin_nonce' );
+
+        $current_user = wp_get_current_user();
+        $name         = ! empty( $_POST['gpx_name'] )
+            ? sanitize_text_field( wp_unslash( $_POST['gpx_name'] ) )
+            : ( ! empty( $current_user->display_name ) ? $current_user->display_name : 'Admin' );
+        $email        = ! empty( $_POST['gpx_email'] )
+            ? sanitize_email( wp_unslash( $_POST['gpx_email'] ) )
+            : ( ! empty( $current_user->user_email ) ? $current_user->user_email : '' );
+        $track_name   = isset( $_POST['gpx_track_name'] )
+            ? sanitize_text_field( wp_unslash( $_POST['gpx_track_name'] ) )
+            : '';
+
+        $file = isset( $_FILES['gpx_file'] ) ? $_FILES['gpx_file'] : array();
+        if ( empty( $track_name ) && ! empty( $file['name'] ) ) {
+            $track_name = sanitize_text_field( pathinfo( $file['name'], PATHINFO_FILENAME ) );
+        }
+
+        $upload_result = gpx_form_save_submission( $name, $track_name, $email, $file );
+        $notice_class  = $upload_result['success'] ? 'notice notice-success is-dismissible' : 'notice notice-error';
+        echo '<div class="' . esc_attr( $notice_class ) . '"><p>' . esc_html( $upload_result['message'] ) . '</p></div>';
+    }
 
     // Handle Delete Action
     if ( isset( $_GET['action'] ) && $_GET['action'] === 'delete' && isset( $_GET['id'] ) ) {
@@ -299,6 +357,10 @@ function gpx_form_admin_page() {
         $wpdb->delete( $table_name, array( 'id' => $id_to_delete ), array( '%d' ) );
         echo '<div class="updated"><p>Submission deleted successfully.</p></div>';
     }
+
+    $current_user  = wp_get_current_user();
+    $default_name  = ! empty( $current_user->display_name ) ? $current_user->display_name : '';
+    $default_email = ! empty( $current_user->user_email ) ? $current_user->user_email : '';
 
     $sort    = gpx_form_resolve_sort_params(
         $_GET,
@@ -326,6 +388,34 @@ function gpx_form_admin_page() {
     <div class="wrap">
         <h1 class="wp-heading-inline">GPX Form Submissions</h1>
         <hr class="wp-header-end">
+
+        <div class="card" style="max-width: 600px; margin: 15px 0 20px; padding: 15px 20px;">
+            <h2 style="margin-top: 0;">Upload GPX File</h2>
+            <form action="" method="POST" enctype="multipart/form-data">
+                <?php wp_nonce_field( 'gpx_admin_upload_action', 'gpx_admin_nonce' ); ?>
+                <table class="form-table" role="presentation" style="margin-top: 0;">
+                    <tr>
+                        <th scope="row"><label for="gpx_admin_track_name">Track Name</label></th>
+                        <td><input type="text" id="gpx_admin_track_name" name="gpx_track_name" class="regular-text" placeholder="Optional (defaults to filename)"></td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><label for="gpx_admin_name">Submitter's Name</label></th>
+                        <td><input type="text" id="gpx_admin_name" name="gpx_name" class="regular-text" value="<?php echo esc_attr( $default_name ); ?>" required></td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><label for="gpx_admin_email">Email</label></th>
+                        <td><input type="email" id="gpx_admin_email" name="gpx_email" class="regular-text" value="<?php echo esc_attr( $default_email ); ?>" required></td>
+                    </tr>
+                    <tr>
+                        <th scope="row"><label for="gpx_admin_file">GPX File</label></th>
+                        <td><input type="file" id="gpx_admin_file" name="gpx_file" accept=".gpx" required></td>
+                    </tr>
+                </table>
+                <p class="submit" style="margin-bottom: 0; padding-bottom: 0;">
+                    <input type="submit" name="gpx_admin_upload" value="Upload GPX" class="button button-primary">
+                </p>
+            </form>
+        </div>
 
         <table class="wp-list-table widefat fixed striped table-view-list" style="margin-top: 20px;">
             <thead>
