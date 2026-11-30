@@ -199,6 +199,63 @@ function gpx_form_handle_public_download() {
 }
 
 /**
+ * Resolve and validate orderby/order parameters against an allowlist.
+ */
+function gpx_form_resolve_sort_params( $source, $orderby_param, $order_param, $allowed_orderby, $default_orderby = 'time', $default_order = 'desc' ) {
+    $orderby = isset( $source[ $orderby_param ] ) && in_array( $source[ $orderby_param ], $allowed_orderby, true )
+        ? $source[ $orderby_param ]
+        : $default_orderby;
+
+    $raw_order = isset( $source[ $order_param ] )
+        ? strtolower( (string) $source[ $order_param ] )
+        : strtolower( (string) $default_order );
+    $order     = ( $raw_order === 'asc' ) ? 'asc' : 'desc';
+
+    return array(
+        'orderby' => $orderby,
+        'order'   => $order,
+    );
+}
+
+/**
+ * Attach parsed GPX distance (in km) to each row and sort by distance if requested.
+ */
+function gpx_form_prepare_rows( $results, $orderby, $order ) {
+    if ( empty( $results ) ) {
+        return array();
+    }
+
+    foreach ( $results as $row ) {
+        $row->distance_km = gpx_form_calculate_distance_km( $row->gpx_data );
+    }
+
+    if ( $orderby === 'distance' ) {
+        usort(
+            $results,
+            function ( $a, $b ) use ( $order ) {
+                if ( $a->distance_km === null && $b->distance_km === null ) {
+                    return 0;
+                }
+                if ( $a->distance_km === null ) {
+                    return 1;
+                }
+                if ( $b->distance_km === null ) {
+                    return -1;
+                }
+                if ( $a->distance_km == $b->distance_km ) {
+                    return 0;
+                }
+
+                $cmp = ( $a->distance_km < $b->distance_km ) ? -1 : 1;
+                return ( $order === 'asc' ) ? $cmp : -$cmp;
+            }
+        );
+    }
+
+    return $results;
+}
+
+/**
  * Render a sortable table header cell for the admin submissions table.
  */
 function gpx_form_render_sortable_header( $column_key, $label, $current_orderby, $current_order ) {
@@ -243,24 +300,28 @@ function gpx_form_admin_page() {
         echo '<div class="updated"><p>Submission deleted successfully.</p></div>';
     }
 
-    // Validate sorting parameters against an allowlist
-    $allowed_orderby = array(
+    $sort    = gpx_form_resolve_sort_params(
+        $_GET,
+        'orderby',
+        'order',
+        array( 'time', 'name', 'track_name', 'distance' ),
+        'time',
+        'desc'
+    );
+    $orderby = $sort['orderby'];
+    $order   = $sort['order'];
+
+    $sql_columns = array(
         'time'       => 'time',
         'name'       => 'name',
         'track_name' => 'track_name',
     );
-    $orderby = isset( $_GET['orderby'] ) && isset( $allowed_orderby[ $_GET['orderby'] ] )
-        ? $_GET['orderby']
-        : 'time';
-    $order   = ( isset( $_GET['order'] ) && strtolower( $_GET['order'] ) === 'asc' )
-        ? 'asc'
-        : 'desc';
+    $orderby_sql = isset( $sql_columns[ $orderby ] ) ? $sql_columns[ $orderby ] : 'time';
+    $order_sql   = isset( $sql_columns[ $orderby ] ) ? strtoupper( $order ) : 'DESC';
 
-    $orderby_sql = $allowed_orderby[ $orderby ];
-    $order_sql   = strtoupper( $order );
-
-    // Fetch records
+    // Fetch records and attach distances (also sorting by distance if requested)
     $results = $wpdb->get_results( "SELECT * FROM $table_name ORDER BY $orderby_sql $order_sql" );
+    $results = gpx_form_prepare_rows( $results, $orderby, $order );
     ?>
     <div class="wrap">
         <h1 class="wp-heading-inline">GPX Form Submissions</h1>
@@ -274,7 +335,7 @@ function gpx_form_admin_page() {
                     <?php gpx_form_render_sortable_header( 'name', "Submitter's Name", $orderby, $order ); ?>
                     <?php gpx_form_render_sortable_header( 'track_name', 'Track Name', $orderby, $order ); ?>
                     <th scope="col">Email</th>
-                    <th scope="col">Distance</th>
+                    <?php gpx_form_render_sortable_header( 'distance', 'Distance', $orderby, $order ); ?>
                     <th scope="col">GPX File</th>
                     <th scope="col">Actions</th>
                 </tr>
@@ -288,7 +349,7 @@ function gpx_form_admin_page() {
                             <td><?php echo esc_html( $row->name ); ?></td>
                             <td><?php echo esc_html( $row->track_name ); ?></td>
                             <td><?php echo esc_html( $row->email ); ?></td>
-                            <td><?php echo esc_html( gpx_form_format_distance( $row->gpx_data, 'mi' ) ); ?></td>
+                            <td><?php echo esc_html( gpx_form_format_distance_value( $row->distance_km, 'mi' ) ); ?></td>
                             <td>
                                 <?php 
                                 $download_url = wp_nonce_url( 
@@ -408,10 +469,9 @@ function gpx_form_calculate_distance_km( $gpx_data ) {
 }
 
 /**
- * Format GPX distance in 'km' or 'mi'. Returns 'N/A' if GPX data cannot be parsed.
+ * Format a precomputed distance (in km) as 'km' or 'mi'. Returns 'N/A' if null.
  */
-function gpx_form_format_distance( $gpx_data, $unit = 'km' ) {
-    $distance_km = gpx_form_calculate_distance_km( $gpx_data );
+function gpx_form_format_distance_value( $distance_km, $unit = 'km' ) {
     if ( $distance_km === null ) {
         return 'N/A';
     }
@@ -423,6 +483,37 @@ function gpx_form_format_distance( $gpx_data, $unit = 'km' ) {
     return number_format_i18n( $distance_km, 2 ) . ' km';
 }
 
+/**
+ * Format GPX distance in 'km' or 'mi'. Returns 'N/A' if GPX data cannot be parsed.
+ */
+function gpx_form_format_distance( $gpx_data, $unit = 'km' ) {
+    return gpx_form_format_distance_value( gpx_form_calculate_distance_km( $gpx_data ), $unit );
+}
+
+/**
+ * Render a sortable table header cell for the front-end [gpx_tracks_list] shortcode.
+ */
+function gpx_form_render_public_sortable_header( $column_key, $label, $current_orderby, $current_order ) {
+    $is_current = ( $current_orderby === $column_key );
+    $next_order = $is_current ? ( $current_order === 'asc' ? 'desc' : 'asc' ) : 'asc';
+    $aria_sort  = $is_current ? ( $current_order === 'asc' ? 'ascending' : 'descending' ) : 'none';
+    $indicator  = $is_current ? ( $current_order === 'asc' ? '▲' : '▼' ) : '⇅';
+    $sort_url   = add_query_arg(
+        array(
+            'gpx_orderby' => $column_key,
+            'gpx_order'   => $next_order,
+        )
+    );
+    ?>
+    <th scope="col" aria-sort="<?php echo esc_attr( $aria_sort ); ?>" style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">
+        <a href="<?php echo esc_url( $sort_url ); ?>" style="text-decoration: none; color: inherit; display: inline-flex; align-items: center; gap: 4px;">
+            <span><?php echo esc_html( $label ); ?></span>
+            <span aria-hidden="true" style="font-size: 0.85em; opacity: <?php echo $is_current ? '1' : '0.45'; ?>;"><?php echo esc_html( $indicator ); ?></span>
+        </a>
+    </th>
+    <?php
+}
+
 // 7. Create the Shortcode for the Front-End GPX List [gpx_tracks_list]
 add_shortcode( 'gpx_tracks_list', 'gpx_form_list_shortcode' );
 function gpx_form_list_shortcode( $atts ) {
@@ -431,13 +522,29 @@ function gpx_form_list_shortcode( $atts ) {
 
     $atts = shortcode_atts(
         array(
-            'unit' => 'km',
+            'unit'    => 'km',
+            'orderby' => 'time',
+            'order'   => 'desc',
         ),
         $atts,
         'gpx_tracks_list'
     );
 
-    $results = $wpdb->get_results( "SELECT id, track_name, gpx_data FROM $table_name ORDER BY time DESC" );
+    $allowed_columns = array( 'track_name', 'distance', 'time' );
+    $defaults        = gpx_form_resolve_sort_params( $atts, 'orderby', 'order', $allowed_columns, 'time', 'desc' );
+    $sort            = gpx_form_resolve_sort_params( $_GET, 'gpx_orderby', 'gpx_order', $allowed_columns, $defaults['orderby'], $defaults['order'] );
+    $orderby         = $sort['orderby'];
+    $order           = $sort['order'];
+
+    $sql_columns = array(
+        'time'       => 'time',
+        'track_name' => 'track_name',
+    );
+    $orderby_sql = isset( $sql_columns[ $orderby ] ) ? $sql_columns[ $orderby ] : 'time';
+    $order_sql   = isset( $sql_columns[ $orderby ] ) ? strtoupper( $order ) : 'DESC';
+
+    $results = $wpdb->get_results( "SELECT id, track_name, gpx_data FROM $table_name ORDER BY $orderby_sql $order_sql" );
+    $results = gpx_form_prepare_rows( $results, $orderby, $order );
 
     ob_start();
     if ( empty( $results ) ) {
@@ -448,15 +555,15 @@ function gpx_form_list_shortcode( $atts ) {
     <table class="gpx-tracks-list" style="width: 100%; border-collapse: collapse; margin: 20px 0;">
         <thead>
             <tr>
-                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Track Name</th>
-                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Distance</th>
-                <th style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Download</th>
+                <?php gpx_form_render_public_sortable_header( 'track_name', 'Track Name', $orderby, $order ); ?>
+                <?php gpx_form_render_public_sortable_header( 'distance', 'Distance', $orderby, $order ); ?>
+                <th scope="col" style="text-align: left; padding: 10px; border-bottom: 2px solid #ddd;">Download</th>
             </tr>
         </thead>
         <tbody>
             <?php foreach ( $results as $row ) : ?>
                 <?php
-                $distance_display = gpx_form_format_distance( $row->gpx_data, $atts['unit'] );
+                $distance_display = gpx_form_format_distance_value( $row->distance_km, $atts['unit'] );
                 $track_title      = ! empty( $row->track_name ) ? $row->track_name : 'Track #' . $row->id;
                 $download_url     = add_query_arg( 'gpx_download', $row->id, home_url( '/' ) );
                 ?>

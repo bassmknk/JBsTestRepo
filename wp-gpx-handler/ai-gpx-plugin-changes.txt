@@ -1,0 +1,81 @@
+AI GPX Plugin Session Changes
+==============================
+Target plugin file: wp-gpx-handler.php
+(Originally gpx-test.php -> renamed to jbs-gpx-uploader.php -> renamed to wp-gpx-handler.php)
+
+Summary of Changes Made in This Session
+---------------------------------------
+
+1. Fixed Admin Table Column Order Mismatch
+   - Aligned the admin submissions table header columns so "Submitter's Name"
+     precedes "Track Name", matching the row data ($row->name followed by
+     $row->track_name).
+
+2. Replaced GPX Snippet View with Download Link (Admin Panel)
+   - Replaced the 300-character <textarea> GPX content snippet in the admin
+     table with a "Download GPX" button linking to a nonce-protected admin
+     download action.
+   - Added gpx_form_handle_download() hooked to `admin_init` to validate
+     `manage_options` capability and the `download_gpx_{id}` nonce before
+     streaming the GPX XML as an attachment (`Content-Type: application/gpx+xml`).
+
+3. Added Front-End List Shortcode [gpx_tracks_list] & Public Download Handler
+   - Registered shortcode [gpx_tracks_list] via gpx_form_list_shortcode($atts)
+     displaying Track Name, Distance, and Download GPX link (omitting private
+     submitter names and email addresses).
+   - Supports optional `unit` attribute (`km` by default, or `mi` for miles).
+   - Extracted gpx_form_stream_download($submission, $id) for shared file
+     streaming between admin and public downloads.
+   - Added gpx_form_handle_public_download() hooked to `init` handling
+     `?gpx_download={id}` for front-end visitors.
+   - Implemented GPX distance calculation using DOMDocument (with LIBXML_NONET
+     and wildcard namespace matching via getElementsByTagNameNS('*', ...))
+     and Haversine summation across <trkseg>/<trkpt> segments, falling back to
+     <rte>/<rtept> routes (returning `N/A` if XML cannot be parsed):
+       - gpx_form_haversine_km($lat1, $lon1, $lat2, $lon2)
+       - gpx_form_sum_point_series_km($points)
+       - gpx_form_calculate_distance_km($gpx_data)
+
+4. Added Admin Table Distance Column (in Miles) & Initial Admin Sorting
+   - Added a "Distance" column to the admin submissions table displaying
+     distances in miles (e.g., `0.69 mi`, or `N/A` for invalid XML), and
+     updated empty-state table colspan to 8.
+   - Extracted gpx_form_format_distance($gpx_data, $unit) and later
+     gpx_form_format_distance_value($distance_km, $unit).
+   - Added gpx_form_render_sortable_header() using WordPress `manage-column`
+     `sortable`/`sorted` classes and `sorting-indicators` markup.
+   - Enabled admin sorting via `orderby` and `order` query parameters for
+     Date & Time (`time`), Submitter's Name (`name`), and Track Name
+     (`track_name`), defaulting to `time DESC`.
+
+5. Added Admin Distance Sorting & Sortable Columns for [gpx_tracks_list]
+   - Added gpx_form_resolve_sort_params() to validate sort columns and order
+     against allowlists.
+   - Added gpx_form_prepare_rows() to precompute `distance_km` once per row and
+     sort numerically via `usort` when `orderby === 'distance'` (placing
+     unparseable/`null` rows at the end).
+   - Enabled sorting by `distance` in the admin submissions table.
+   - Added gpx_form_render_public_sortable_header() to make "Track Name" and
+     "Distance" headers clickable in [gpx_tracks_list], with `aria-sort`
+     attributes and `▲`/`▼`/`⇅` indicators using prefixed query params
+     (`gpx_orderby` and `gpx_order`) to avoid colliding with WordPress query vars.
+   - Added optional `orderby` (default `time`) and `order` (default `desc`)
+     shortcode attributes to [gpx_tracks_list].
+
+Verification Performed
+----------------------
+- `php -l /home/bassmknk/dev/Google/AntiGrav/wp-gpx-handler.php` passed with
+  no syntax errors.
+- Executed PHP CLI verification with stubbed WordPress helper functions and a
+  mocked `$wpdb` verifying:
+  - GPX distance parsing for default-namespaced, un-namespaced, prefixed,
+    route-only, and invalid XML inputs.
+  - Admin sorting by `time`, `name`, `track_name`, and `distance` (`asc`/`desc`
+    with `N/A` sorted last), plus invalid parameter fallback to `time DESC`.
+  - Admin distance display in miles (`0.69 mi`) and `colspan="8"` on empty
+    results.
+  - [gpx_tracks_list] rendering for empty state, `km` and `mi` units,
+    shortcode `orderby`/`order` defaults, and `gpx_orderby`/`gpx_order`
+    sorting with `aria-sort` attributes.
+- Note: Live WordPress database execution and HTTP download header streaming
+  were not run in this environment.
