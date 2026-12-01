@@ -702,6 +702,10 @@ function gpx_form_list_shortcode( $atts ) {
         </tbody>
     </table>
     <?php
+    if ( current_user_can( 'manage_options' ) ) {
+        $admin_url = admin_url( 'admin.php?page=gpx-submissions' );
+        echo '<div style="position: fixed; bottom: 20px; right: 20px;"><a href="' . esc_url( $admin_url ) . '" class="button button-primary">Go to Admin Panel</a></div>';
+    }
     return ob_get_clean();
 }
 
@@ -1000,4 +1004,3 @@ function gpx_form_route_shortcode( $atts ) {
     <?php
     return ob_get_clean();
 }
-
