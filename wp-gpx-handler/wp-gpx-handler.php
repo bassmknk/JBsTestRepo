@@ -488,14 +488,14 @@ function gpx_form_haversine_km( $lat1, $lon1, $lat2, $lon2 ) {
 }
 
 /**
- * Sum sequential Haversine distances across a DOMNodeList of GPX point elements.
+ * Parse a DOMNodeList of GPX point elements into coordinate/elevation/distance points.
  */
-function gpx_form_sum_point_series_km( $points ) {
-    $distance_km = 0.0;
-    $prev_lat    = null;
-    $prev_lon    = null;
+function gpx_form_extract_segment_points( $point_nodes, &$running_km ) {
+    $segment  = array();
+    $prev_lat = null;
+    $prev_lon = null;
 
-    foreach ( $points as $pt ) {
+    foreach ( $point_nodes as $pt ) {
         if ( ! $pt->hasAttribute( 'lat' ) || ! $pt->hasAttribute( 'lon' ) ) {
             continue;
         }
@@ -510,21 +510,37 @@ function gpx_form_sum_point_series_km( $points ) {
         $lon = (float) $lon_raw;
 
         if ( $prev_lat !== null && $prev_lon !== null ) {
-            $distance_km += gpx_form_haversine_km( $prev_lat, $prev_lon, $lat, $lon );
+            $running_km += gpx_form_haversine_km( $prev_lat, $prev_lon, $lat, $lon );
         }
+
+        $ele       = null;
+        $ele_nodes = $pt->getElementsByTagNameNS( '*', 'ele' );
+        if ( $ele_nodes->length > 0 ) {
+            $ele_raw = trim( $ele_nodes->item( 0 )->nodeValue );
+            if ( is_numeric( $ele_raw ) ) {
+                $ele = (float) $ele_raw;
+            }
+        }
+
+        $segment[] = array(
+            'lat'     => $lat,
+            'lon'     => $lon,
+            'ele'     => $ele,
+            'dist_km' => $running_km,
+        );
 
         $prev_lat = $lat;
         $prev_lon = $lon;
     }
 
-    return $distance_km;
+    return $segment;
 }
 
 /**
- * Parse GPX XML content and calculate total track (or route) distance in km.
+ * Parse GPX XML content into segments of points (lat, lon, ele, dist_km) and total_km.
  * Returns null if XML cannot be parsed.
  */
-function gpx_form_calculate_distance_km( $gpx_data ) {
+function gpx_form_parse_gpx_points( $gpx_data ) {
     if ( empty( $gpx_data ) || ! is_string( $gpx_data ) ) {
         return null;
     }
@@ -539,23 +555,41 @@ function gpx_form_calculate_distance_km( $gpx_data ) {
         return null;
     }
 
-    $total_km   = 0.0;
-    $segments   = $dom->getElementsByTagNameNS( '*', 'trkseg' );
+    $total_km      = 0.0;
+    $segments_data = array();
+    $segments      = $dom->getElementsByTagNameNS( '*', 'trkseg' );
 
     if ( $segments->length > 0 ) {
         foreach ( $segments as $seg ) {
-            $total_km += gpx_form_sum_point_series_km( $seg->getElementsByTagNameNS( '*', 'trkpt' ) );
+            $pts = gpx_form_extract_segment_points( $seg->getElementsByTagNameNS( '*', 'trkpt' ), $total_km );
+            if ( ! empty( $pts ) ) {
+                $segments_data[] = $pts;
+            }
         }
-        return $total_km;
+    } else {
+        // Fallback to routes (<rte>/<rtept>) if no track segments exist.
+        $routes = $dom->getElementsByTagNameNS( '*', 'rte' );
+        foreach ( $routes as $rte ) {
+            $pts = gpx_form_extract_segment_points( $rte->getElementsByTagNameNS( '*', 'rtept' ), $total_km );
+            if ( ! empty( $pts ) ) {
+                $segments_data[] = $pts;
+            }
+        }
     }
 
-    // Fallback to routes (<rte>/<rtept>) if no track segments exist.
-    $routes = $dom->getElementsByTagNameNS( '*', 'rte' );
-    foreach ( $routes as $rte ) {
-        $total_km += gpx_form_sum_point_series_km( $rte->getElementsByTagNameNS( '*', 'rtept' ) );
-    }
+    return array(
+        'segments' => $segments_data,
+        'total_km' => $total_km,
+    );
+}
 
-    return $total_km;
+/**
+ * Parse GPX XML content and calculate total track (or route) distance in km.
+ * Returns null if XML cannot be parsed.
+ */
+function gpx_form_calculate_distance_km( $gpx_data ) {
+    $parsed = gpx_form_parse_gpx_points( $gpx_data );
+    return $parsed === null ? null : $parsed['total_km'];
 }
 
 /**
@@ -667,6 +701,302 @@ function gpx_form_list_shortcode( $atts ) {
             <?php endforeach; ?>
         </tbody>
     </table>
+    <?php
+    return ob_get_clean();
+}
+
+/**
+ * Downsample a sequential array of points to at most $max_points, preserving endpoints.
+ */
+function gpx_form_downsample_points( $points, $max_points = 300 ) {
+    $count = count( $points );
+    if ( $count <= $max_points || $max_points < 2 ) {
+        return $points;
+    }
+
+    $sampled = array();
+    $step    = ( $count - 1 ) / ( $max_points - 1 );
+    for ( $i = 0; $i < $max_points; $i++ ) {
+        $index     = (int) round( $i * $step );
+        $sampled[] = $points[ $index ];
+    }
+
+    return $sampled;
+}
+
+/**
+ * Extract elevation profile data (in feet vs distance in miles) from parsed GPX segments.
+ */
+function gpx_form_extract_elevation_profile( $parsed ) {
+    if ( empty( $parsed['segments'] ) ) {
+        return null;
+    }
+
+    $points  = array();
+    $min_ft  = null;
+    $max_ft  = null;
+    $gain_ft = 0.0;
+
+    foreach ( $parsed['segments'] as $segment ) {
+        $prev_ft = null;
+        foreach ( $segment as $pt ) {
+            if ( $pt['ele'] === null ) {
+                continue;
+            }
+
+            $ele_ft  = $pt['ele'] * 3.28084;
+            $dist_mi = $pt['dist_km'] * 0.621371;
+
+            if ( $min_ft === null || $ele_ft < $min_ft ) {
+                $min_ft = $ele_ft;
+            }
+            if ( $max_ft === null || $ele_ft > $max_ft ) {
+                $max_ft = $ele_ft;
+            }
+            if ( $prev_ft !== null && $ele_ft > $prev_ft ) {
+                $gain_ft += ( $ele_ft - $prev_ft );
+            }
+
+            $points[] = array(
+                'dist_mi' => $dist_mi,
+                'ele_ft'  => $ele_ft,
+            );
+            $prev_ft  = $ele_ft;
+        }
+    }
+
+    if ( count( $points ) < 2 ) {
+        return null;
+    }
+
+    return array(
+        'points'  => gpx_form_downsample_points( $points, 300 ),
+        'min_ft'  => $min_ft,
+        'max_ft'  => $max_ft,
+        'gain_ft' => $gain_ft,
+    );
+}
+
+/**
+ * Render an inline SVG map of the GPX route path.
+ */
+function gpx_form_render_route_svg( $parsed ) {
+    if ( empty( $parsed['segments'] ) ) {
+        return '<p>No route coordinates found in this GPX file.</p>';
+    }
+
+    $min_lat = null;
+    $max_lat = null;
+    $min_lon = null;
+    $max_lon = null;
+
+    foreach ( $parsed['segments'] as $segment ) {
+        foreach ( $segment as $pt ) {
+            $min_lat = ( $min_lat === null || $pt['lat'] < $min_lat ) ? $pt['lat'] : $min_lat;
+            $max_lat = ( $max_lat === null || $pt['lat'] > $max_lat ) ? $pt['lat'] : $max_lat;
+            $min_lon = ( $min_lon === null || $pt['lon'] < $min_lon ) ? $pt['lon'] : $min_lon;
+            $max_lon = ( $max_lon === null || $pt['lon'] > $max_lon ) ? $pt['lon'] : $max_lon;
+        }
+    }
+
+    $width     = 600;
+    $height    = 300;
+    $pad       = 24;
+    $mid_lat   = ( $min_lat + $max_lat ) / 2.0;
+    $lon_scale = max( 0.01, cos( deg2rad( $mid_lat ) ) );
+
+    $span_x = ( $max_lon - $min_lon ) * $lon_scale;
+    $span_y = $max_lat - $min_lat;
+    $draw_w = $width - ( 2 * $pad );
+    $draw_h = $height - ( 2 * $pad );
+
+    if ( $span_x <= 0 && $span_y <= 0 ) {
+        $scale    = 1.0;
+        $offset_x = $width / 2.0;
+        $offset_y = $height / 2.0;
+    } else {
+        $scale_x  = ( $span_x > 0 ) ? ( $draw_w / $span_x ) : PHP_FLOAT_MAX;
+        $scale_y  = ( $span_y > 0 ) ? ( $draw_h / $span_y ) : PHP_FLOAT_MAX;
+        $scale    = min( $scale_x, $scale_y );
+        $offset_x = ( $width - ( $span_x * $scale ) ) / 2.0;
+        $offset_y = ( $height - ( $span_y * $scale ) ) / 2.0;
+    }
+
+    $polylines   = '';
+    $start_point = null;
+    $end_point   = null;
+
+    foreach ( $parsed['segments'] as $segment ) {
+        $sampled = gpx_form_downsample_points( $segment, 300 );
+        $coords  = array();
+        foreach ( $sampled as $pt ) {
+            $sx       = round( $offset_x + ( ( $pt['lon'] - $min_lon ) * $lon_scale * $scale ), 2 );
+            $sy       = round( $offset_y + ( ( $max_lat - $pt['lat'] ) * $scale ), 2 );
+            $coords[] = $sx . ',' . $sy;
+            if ( $start_point === null ) {
+                $start_point = array( $sx, $sy );
+            }
+            $end_point = array( $sx, $sy );
+        }
+        $polylines .= '<polyline fill="none" stroke="#2271b1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $coords ) ) . '" />';
+    }
+
+    $markers = '';
+    if ( $start_point !== null ) {
+        $markers .= '<circle cx="' . esc_attr( $start_point[0] ) . '" cy="' . esc_attr( $start_point[1] ) . '" r="5" fill="#1e8e3e" stroke="#ffffff" stroke-width="2" />';
+    }
+    if ( $end_point !== null ) {
+        $markers .= '<circle cx="' . esc_attr( $end_point[0] ) . '" cy="' . esc_attr( $end_point[1] ) . '" r="5" fill="#d93025" stroke="#ffffff" stroke-width="2" />';
+    }
+
+    $svg  = '<svg class="gpx-route-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX route map" style="width: 100%; height: auto; display: block; background: #f8f9fa; border: 1px solid #e2e4e7; border-radius: 4px;">';
+    $svg .= $polylines . $markers;
+    $svg .= '</svg>';
+    $svg .= '<div style="font-size: 12px; color: #555; margin-top: 6px; display: flex; gap: 16px;">';
+    $svg .= '<span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#1e8e3e;margin-right:4px;"></span>Start</span>';
+    $svg .= '<span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#d93025;margin-right:4px;"></span>Finish</span>';
+    $svg .= '</div>';
+
+    return $svg;
+}
+
+/**
+ * Render an inline SVG elevation profile chart (elevation in ft vs distance in mi).
+ */
+function gpx_form_render_elevation_svg( $profile ) {
+    if ( $profile === null || empty( $profile['points'] ) ) {
+        return '<p>Elevation data is not available for this GPX file.</p>';
+    }
+
+    $width  = 600;
+    $height = 220;
+    $left   = 58;
+    $right  = 20;
+    $top    = 18;
+    $bottom = 34;
+    $plot_w = $width - $left - $right;
+    $plot_h = $height - $top - $bottom;
+
+    $min_ft = $profile['min_ft'];
+    $max_ft = $profile['max_ft'];
+    $range  = $max_ft - $min_ft;
+    if ( $range <= 0.0 ) {
+        $y_min = $min_ft - 10.0;
+        $y_max = $max_ft + 10.0;
+    } else {
+        $pad   = $range * 0.08;
+        $y_min = $min_ft - $pad;
+        $y_max = $max_ft + $pad;
+    }
+
+    $last_pt  = end( $profile['points'] );
+    $max_dist = max( 0.01, (float) $last_pt['dist_mi'] );
+
+    $line_coords = array();
+    foreach ( $profile['points'] as $pt ) {
+        $px            = round( $left + ( ( $pt['dist_mi'] / $max_dist ) * $plot_w ), 2 );
+        $py            = round( $top + $plot_h - ( ( ( $pt['ele_ft'] - $y_min ) / ( $y_max - $y_min ) ) * $plot_h ), 2 );
+        $line_coords[] = $px . ',' . $py;
+    }
+
+    $baseline_y  = round( $top + $plot_h, 2 );
+    $first_x     = round( $left, 2 );
+    $last_x      = round( $left + $plot_w, 2 );
+    $area_coords = array_merge(
+        array( $first_x . ',' . $baseline_y ),
+        $line_coords,
+        array( $last_x . ',' . $baseline_y )
+    );
+
+    $grid = '';
+    for ( $i = 0; $i <= 4; $i++ ) {
+        $ratio = $i / 4.0;
+        $gy    = round( $top + $plot_h - ( $ratio * $plot_h ), 2 );
+        $val   = number_format_i18n( $y_min + ( $ratio * ( $y_max - $y_min ) ), 0 ) . ' ft';
+        $grid .= '<line x1="' . $left . '" y1="' . $gy . '" x2="' . ( $width - $right ) . '" y2="' . $gy . '" stroke="#e5e7eb" stroke-width="1" />';
+        $grid .= '<text x="' . ( $left - 6 ) . '" y="' . ( $gy + 4 ) . '" text-anchor="end" font-size="11" fill="#555">' . esc_html( $val ) . '</text>';
+    }
+
+    $x_labels = '';
+    foreach ( array( 0.0, 0.5, 1.0 ) as $ratio ) {
+        $lx        = round( $left + ( $ratio * $plot_w ), 2 );
+        $anchor    = $ratio === 0.0 ? 'start' : ( $ratio === 1.0 ? 'end' : 'middle' );
+        $dist_lbl  = number_format_i18n( $ratio * $max_dist, 2 ) . ' mi';
+        $x_labels .= '<text x="' . $lx . '" y="' . ( $height - 10 ) . '" text-anchor="' . $anchor . '" font-size="11" fill="#555">' . esc_html( $dist_lbl ) . '</text>';
+    }
+
+    $svg  = '<svg class="gpx-elevation-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX elevation profile" style="width: 100%; height: auto; display: block; background: #ffffff; border: 1px solid #e2e4e7; border-radius: 4px;">';
+    $svg .= $grid . $x_labels;
+    $svg .= '<polygon fill="rgba(34, 113, 177, 0.18)" points="' . esc_attr( implode( ' ', $area_coords ) ) . '" />';
+    $svg .= '<polyline fill="none" stroke="#2271b1" stroke-width="2" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $line_coords ) ) . '" />';
+    $svg .= '</svg>';
+
+    return $svg;
+}
+
+// 8. Create the Shortcode for Displaying GPX Route, Distance (mi), and Elevation Profile [gpx_route]
+add_shortcode( 'gpx_route', 'gpx_form_route_shortcode' );
+function gpx_form_route_shortcode( $atts ) {
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'gpx_form_submissions';
+
+    $atts = shortcode_atts(
+        array(
+            'id'    => '',
+            'track' => '',
+        ),
+        $atts,
+        'gpx_route'
+    );
+
+    $requested_id = ! empty( $atts['id'] )
+        ? absint( $atts['id'] )
+        : ( isset( $_GET['gpx_route_id'] ) ? absint( $_GET['gpx_route_id'] ) : 0 );
+
+    if ( $requested_id > 0 ) {
+        $row = $wpdb->get_row( $wpdb->prepare( "SELECT id, track_name, gpx_data FROM $table_name WHERE id = %d", $requested_id ) );
+    } elseif ( ! empty( $atts['track'] ) ) {
+        $track_query = sanitize_text_field( $atts['track'] );
+        $row         = $wpdb->get_row( $wpdb->prepare( "SELECT id, track_name, gpx_data FROM $table_name WHERE track_name = %s ORDER BY time DESC LIMIT 1", $track_query ) );
+    } else {
+        $row = $wpdb->get_row( "SELECT id, track_name, gpx_data FROM $table_name ORDER BY time DESC LIMIT 1" );
+    }
+
+    if ( ! $row ) {
+        return '<p>GPX route not found.</p>';
+    }
+
+    $parsed = gpx_form_parse_gpx_points( $row->gpx_data );
+    if ( $parsed === null ) {
+        return '<p>Unable to parse GPX route data.</p>';
+    }
+
+    $track_title      = ! empty( $row->track_name ) ? $row->track_name : 'Track #' . $row->id;
+    $distance_display = gpx_form_format_distance_value( $parsed['total_km'], 'mi' );
+    $profile          = gpx_form_extract_elevation_profile( $parsed );
+
+    ob_start();
+    ?>
+    <div class="gpx-route-card" style="border: 1px solid #ddd; border-radius: 6px; padding: 16px; margin: 20px 0; background: #fff;">
+        <div class="gpx-route-header" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 14px; border-bottom: 1px solid #eee; padding-bottom: 10px;">
+            <h3 class="gpx-route-title" style="margin: 0;"><?php echo esc_html( $track_title ); ?></h3>
+            <div class="gpx-route-stats" style="font-size: 0.95em; color: #444;">
+                <strong>Distance:</strong> <?php echo esc_html( $distance_display ); ?>
+                <?php if ( $profile !== null ) : ?>
+                    &nbsp;|&nbsp; <strong>Elev. Gain:</strong> <?php echo esc_html( number_format_i18n( $profile['gain_ft'], 0 ) . ' ft' ); ?>
+                    &nbsp;|&nbsp; <strong>Min / Max:</strong> <?php echo esc_html( number_format_i18n( $profile['min_ft'], 0 ) . ' ft / ' . number_format_i18n( $profile['max_ft'], 0 ) . ' ft' ); ?>
+                <?php endif; ?>
+            </div>
+        </div>
+        <div class="gpx-route-map" style="margin-bottom: 16px;">
+            <div style="font-weight: 600; margin-bottom: 6px;">Route</div>
+            <?php echo gpx_form_render_route_svg( $parsed ); ?>
+        </div>
+        <div class="gpx-route-elevation">
+            <div style="font-weight: 600; margin-bottom: 6px;">Elevation Profile</div>
+            <?php echo gpx_form_render_elevation_svg( $profile ); ?>
+        </div>
+    </div>
     <?php
     return ob_get_clean();
 }
