@@ -399,71 +399,62 @@ function gpx_form_admin_page() {
                         <td><input type="text" id="gpx_admin_track_name" name="gpx_track_name" class="regular-text" placeholder="Optional (defaults to filename)"></td>
                     </tr>
                     <tr>
-                        <th scope="row"><label for="gpx_admin_name">Submitter's Name</label></th>
+                        <th scope="row"><label for="gpx_admin_name">Submitter's Name:</label></th>
                         <td><input type="text" id="gpx_admin_name" name="gpx_name" class="regular-text" value="<?php echo esc_attr( $default_name ); ?>" required></td>
                     </tr>
                     <tr>
-                        <th scope="row"><label for="gpx_admin_email">Email</label></th>
-                        <td><input type="email" id="gpx_admin_email" name="gpx_email" class="regular-text" value="<?php echo esc_attr( $default_email ); ?>" required></td>
+                        <th scope="row"><label for="gpx_admin_email">Email:</label></th>
+                        <td><input type="email" id="gpx_admin_email" name="gpx_email" required style="width:100%;" value="<?php echo esc_attr( $default_email ); ?>"></td>
                     </tr>
                     <tr>
-                        <th scope="row"><label for="gpx_admin_file">GPX File</label></th>
+                        <th scope="row"><label for="gpx_admin_file">GPX File:</label></th>
                         <td><input type="file" id="gpx_admin_file" name="gpx_file" accept=".gpx" required></td>
                     </tr>
                 </table>
-                <p class="submit" style="margin-bottom: 0; padding-bottom: 0;">
-                    <input type="submit" name="gpx_admin_upload" value="Upload GPX" class="button button-primary">
+                <p class="submit">
+                    <input type="submit" name="submit" id="submit" class="button button-primary" value="Upload GPX File">
                 </p>
             </form>
         </div>
 
-        <table class="wp-list-table widefat fixed striped table-view-list" style="margin-top: 20px;">
+        <table class="wp-list-table widefat fixed striped">
             <thead>
                 <tr>
-                    <th scope="col" style="width: 50px;">ID</th>
-                    <?php gpx_form_render_sortable_header( 'time', 'Date & Time', $orderby, $order ); ?>
-                    <?php gpx_form_render_sortable_header( 'name', "Submitter's Name", $orderby, $order ); ?>
-                    <?php gpx_form_render_sortable_header( 'track_name', 'Track Name', $orderby, $order ); ?>
-                    <th scope="col">Email</th>
-                    <?php gpx_form_render_sortable_header( 'distance', 'Distance', $orderby, $order ); ?>
-                    <th scope="col">GPX File</th>
-                    <th scope="col">Actions</th>
+                    <?php
+                    $sortable_columns = array(
+                        'time'       => 'Time',
+                        'name'       => 'Name',
+                        'track_name' => 'Track Name',
+                        'distance'   => 'Distance',
+                    );
+                    foreach ( $sortable_columns as $key => $label ) {
+                        gpx_form_render_sortable_header( $key, $label, $orderby, $order );
+                    }
+                    ?>
                 </tr>
             </thead>
             <tbody>
-                <?php if ( ! empty( $results ) ) : ?>
+                <?php if ( empty( $results ) ) : ?>
+                    <tr>
+                        <td colspan="4">No submissions found.</td>
+                    </tr>
+                <?php else : ?>
                     <?php foreach ( $results as $row ) : ?>
                         <tr>
-                            <td><?php echo esc_html( $row->id ); ?></td>
                             <td><?php echo esc_html( $row->time ); ?></td>
                             <td><?php echo esc_html( $row->name ); ?></td>
                             <td><?php echo esc_html( $row->track_name ); ?></td>
-                            <td><?php echo esc_html( $row->email ); ?></td>
-                            <td><?php echo esc_html( gpx_form_format_distance_value( $row->distance_km, 'mi' ) ); ?></td>
+                            <td><?php echo esc_html( gpx_form_format_distance_value( $row->distance_km ) ); ?></td>
                             <td>
-                                <?php 
-                                $download_url = wp_nonce_url( 
-                                    admin_url( 'admin.php?page=gpx-submissions&action=download&id=' . $row->id ), 
-                                    'download_gpx_' . $row->id 
-                                ); 
+                                <a href="<?php echo esc_url( add_query_arg( array( 'gpx_download' => $row->id ), home_url( '/' ) ) ); ?>" class="button button-secondary">Download GPX</a>
+                                <?php
+                                if ( current_user_can( 'manage_options' ) ) {
+                                    echo '<a href="' . esc_url( wp_nonce_url( add_query_arg( array( 'action' => 'delete', 'id' => $row->id ), admin_url( 'admin.php?page=gpx-submissions' ) ) ) . '" class="button button-link-delete" onclick="return confirm(\'Are you sure you want to delete this item?\');">Delete</a>';
+                                }
                                 ?>
-                                <a href="<?php echo esc_url( $download_url ); ?>" class="button button-secondary">Download GPX</a>
-                            </td>
-                            <td>
-                                <?php 
-                                $delete_url = wp_nonce_url( 
-                                    admin_url( 'admin.php?page=gpx-submissions&action=delete&id=' . $row->id ), 
-                                    'delete_gpx_' . $row->id 
-                                ); 
-                                ?>
-                                <a href="<?php echo esc_url( $delete_url ); ?>" class="button button-link-delete" onclick="return confirm('Are you sure you want to delete this item?');" style="color: #b32d2e;">Remove</a>
                             </td>
                         </tr>
                     <?php endforeach; ?>
-                <?php else : ?>
-                    <tr>
-                        <td colspan="8">No submissions found.</td>
-                    </tr>
                 <?php endif; ?>
             </tbody>
         </table>
@@ -710,6 +701,12 @@ function gpx_form_list_shortcode( $atts ) {
         </tbody>
     </table>
     <?php
+    if ( current_user_can( 'manage_options' ) ) {
+        $admin_url = admin_url( 'admin.php?page=gpx-submissions' );
+        echo '<div style="position: fixed; bottom: 20px; right: 20px; z-index: 1000;">';
+        echo '<a href="' . esc_url( $admin_url ) . '" class="button button-primary">GPX Admin</a>';
+        echo '</div>';
+    }
     return ob_get_clean();
 }
 
@@ -1242,4 +1239,3 @@ function gpx_form_route_shortcode( $atts ) {
     <?php
     return ob_get_clean();
 }
-
