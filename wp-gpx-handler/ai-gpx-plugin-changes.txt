@@ -122,5 +122,59 @@ Verification Performed
   gpx_form_process_submission() compatibility. (Live WordPress database and
   browser multipart upload were not run in this environment.)
 
+> add shortcode that dispays gpx route, distance in miles and elevation profile
+  with name
+
+○ Thought for 44.3s (Syntax validation required via command-line linting on...)
+● Explored 1 file (wp-gpx-handler.php)
+● Edited 1 file (wp-gpx-handler.php)
+… 5 more actions (4 reads, 1 edit) …
+● Ran (php -l /home/bassmknk/dev/Google/AntiGrav/wp-gpx-handler.php && php...)
+● Explored 1 file (wp-gpx-handler.php) (ctrl+o to expand)
+
+  Added the [gpx_route] shortcode to wp-gpx-handler.php to display a track's
+  name, distance in miles, GPX route visualization, and elevation profile.
+
+  Changes
+
+  1. Unified GPX Point & Elevation Parser (Lines 493–593)
+      • Replaced gpx_form_sum_point_series_km() with
+      gpx_form_extract_segment_points() and gpx_form_parse_gpx_points() to
+      extract coordinates (lat, lon), optional elevation (<ele> in meters),
+      and cumulative Haversine distance (dist_km) per segment
+      (<trkseg>/<trkpt>, falling back to <rte>/<rtept>).
+      • Updated gpx_form_calculate_distance_km() to reuse
+      gpx_form_parse_gpx_points().
+  2. Route Map & Elevation Profile Rendering (Lines 711–935)
+      • Added gpx_form_downsample_points() to cap rendered SVG series at 300
+      points while preserving endpoints.
+      • Added gpx_form_extract_elevation_profile() to convert elevation to
+      feet (ft), distance to miles (mi), and compute min_ft, max_ft, and
+      gain_ft.
+      • Added gpx_form_render_route_svg() to project route coordinates
+      (cosine-latitude scaled) into an inline SVG with Start/Finish markers.
+      • Added gpx_form_render_elevation_svg() to render an inline SVG
+      elevation area chart (ft vs. mi), or a fallback message when <ele> data
+      is absent.
+  3. [gpx_route] Shortcode (Lines 937–1002)
+      • Accepts optional id ([gpx_route id="5"]), track ([gpx_route
+      track="Twin Peaks Climb"]), or ?gpx_route_id= query parameter; defaults
+      to the most recent submission when omitted.
+      • Displays the track name, distance in miles, elevation gain / min /
+      max (when available), route SVG, and elevation profile SVG.
+
+
+  Verification
+
+  • php -l /home/bassmknk/dev/Google/AntiGrav/wp-gpx-handler.php passed with
+  no syntax errors.
+  • Executed a PHP CLI test with stubbed WordPress helpers and a mocked $wpdb
+  verifying [gpx_route] lookup by id, track, and missing-row fallback (<p>GPX
+  route not found.</p>), track name, distance in mi, elevation gain in ft, .
+  gpx-route-svg and .gpx-elevation-svg rendering, missing-elevation fallback
+  text, downsampling from 1000 to 300 points, and
+  gpx_form_calculate_distance_km() compatibility. (Live WordPress database
+  and browser rendering were not run in this environment.)
+
 ==============================
 

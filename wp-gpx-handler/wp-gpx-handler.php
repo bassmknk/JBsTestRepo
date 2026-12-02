@@ -567,10 +567,18 @@ function gpx_form_parse_gpx_points( $gpx_data ) {
             }
         }
     } else {
-        // Fallback to routes (<rte>/<rtept>) if no track segments exist.
+        // Fallback to routes (<rte>/<rtept>) or bare <trkpt> elements if no track segments exist.
         $routes = $dom->getElementsByTagNameNS( '*', 'rte' );
-        foreach ( $routes as $rte ) {
-            $pts = gpx_form_extract_segment_points( $rte->getElementsByTagNameNS( '*', 'rtept' ), $total_km );
+        if ( $routes->length > 0 ) {
+            foreach ( $routes as $rte ) {
+                $pts = gpx_form_extract_segment_points( $rte->getElementsByTagNameNS( '*', 'rtept' ), $total_km );
+                if ( ! empty( $pts ) ) {
+                    $segments_data[] = $pts;
+                }
+            }
+        } else {
+            $bare_pts = $dom->getElementsByTagNameNS( '*', 'trkpt' );
+            $pts      = gpx_form_extract_segment_points( $bare_pts, $total_km );
             if ( ! empty( $pts ) ) {
                 $segments_data[] = $pts;
             }
@@ -702,10 +710,6 @@ function gpx_form_list_shortcode( $atts ) {
         </tbody>
     </table>
     <?php
-    if ( current_user_can( 'manage_options' ) ) {
-        $admin_url = admin_url( 'admin.php?page=gpx-submissions' );
-        echo '<div style="position: fixed; bottom: 20px; right: 20px;"><a href="' . esc_url( $admin_url ) . '" class="button button-primary">Go to Admin Panel</a></div>';
-    }
     return ob_get_clean();
 }
 
@@ -782,7 +786,213 @@ function gpx_form_extract_elevation_profile( $parsed ) {
 }
 
 /**
- * Render an inline SVG map of the GPX route path.
+ * Resolve site accent and background colors from WordPress global styles or theme mods.
+ */
+function gpx_form_get_theme_colors() {
+    $accent     = '';
+    $background = '';
+
+    if ( function_exists( 'wp_get_global_styles' ) ) {
+        $styles = wp_get_global_styles();
+        if ( ! empty( $styles['elements']['button']['color']['background'] ) ) {
+            $accent = $styles['elements']['button']['color']['background'];
+        } elseif ( ! empty( $styles['elements']['link']['color']['text'] ) ) {
+            $accent = $styles['elements']['link']['color']['text'];
+        }
+        if ( ! empty( $styles['color']['background'] ) ) {
+            $background = $styles['color']['background'];
+        }
+    }
+
+    if ( empty( $accent ) && function_exists( 'get_theme_mod' ) ) {
+        foreach ( array( 'accent_color', 'primary_color', 'link_color' ) as $mod_key ) {
+            $val = get_theme_mod( $mod_key );
+            if ( is_string( $val ) && ! empty( $val ) ) {
+                $accent = $val;
+                break;
+            }
+        }
+    }
+
+    $sanitize_css_color = function ( $value ) {
+        $value = trim( (string) $value );
+        if ( preg_match( '/^(#[0-9a-fA-F]{3,8}|var\(--[a-zA-Z0-9_-]+\)|rgba?\([0-9.,%\s]+\)|hsla?\([0-9.,%\s]+\))$/', $value ) ) {
+            return $value;
+        }
+        return '';
+    };
+
+    return array(
+        'accent'     => $sanitize_css_color( $accent ),
+        'background' => $sanitize_css_color( $background ),
+    );
+}
+
+/**
+ * Register Leaflet CSS/JS on front-end and pre-enqueue in <head> when [gpx_route] is present.
+ */
+add_action( 'wp_enqueue_scripts', 'gpx_form_register_route_assets' );
+function gpx_form_register_route_assets() {
+    wp_register_style( 'gpx-leaflet', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', array(), '1.9.4' );
+    wp_register_script( 'gpx-leaflet', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js', array(), '1.9.4', true );
+
+    $leaflet_css_fix = '
+        .gpx-route-map-area .leaflet-pane svg { max-width: none !important; max-height: none !important; }
+        .gpx-route-map-area .leaflet-tile { max-width: none !important; max-height: none !important; }
+        .gpx-route-map-area .leaflet-container { font-family: inherit; }
+    ';
+    if ( function_exists( 'wp_add_inline_style' ) ) {
+        wp_add_inline_style( 'gpx-leaflet', $leaflet_css_fix );
+    }
+
+    if ( function_exists( 'is_singular' ) && is_singular() && function_exists( 'get_post' ) && function_exists( 'has_shortcode' ) ) {
+        $post = get_post();
+        if ( $post && has_shortcode( $post->post_content, 'gpx_route' ) ) {
+            gpx_form_enqueue_route_assets();
+        }
+    }
+}
+
+/**
+ * Enqueue Leaflet CSS/JS and route map initialization script once per request.
+ */
+function gpx_form_enqueue_route_assets() {
+    static $enqueued = false;
+    if ( $enqueued ) {
+        return;
+    }
+    $enqueued = true;
+
+    if ( ! function_exists( 'wp_enqueue_style' ) || ! function_exists( 'wp_enqueue_script' ) ) {
+        return;
+    }
+
+    wp_enqueue_style( 'gpx-leaflet', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css', array(), '1.9.4' );
+    wp_enqueue_script( 'gpx-leaflet', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js', array(), '1.9.4', true );
+
+    $init_js = <<<'JS'
+(function() {
+  function resolveCardAccent(card) {
+    if (!card) { return '#2271b1'; }
+    var probe = document.createElement('a');
+    probe.href = '#';
+    probe.style.position = 'absolute';
+    probe.style.visibility = 'hidden';
+    probe.style.pointerEvents = 'none';
+    probe.style.color = 'var(--gpx-accent, rgb(1, 2, 3))';
+    card.appendChild(probe);
+    var resolved = window.getComputedStyle(probe).color;
+    card.removeChild(probe);
+
+    if (resolved && resolved !== 'rgb(1, 2, 3)' && resolved !== 'rgba(0, 0, 0, 0)' && resolved !== 'transparent') {
+      return resolved;
+    }
+
+    var linkProbe = document.createElement('a');
+    linkProbe.href = '#';
+    linkProbe.style.position = 'absolute';
+    linkProbe.style.visibility = 'hidden';
+    linkProbe.style.pointerEvents = 'none';
+    card.appendChild(linkProbe);
+    var linkColor = window.getComputedStyle(linkProbe).color;
+    card.removeChild(linkProbe);
+
+    if (linkColor && linkColor !== 'rgba(0, 0, 0, 0)' && linkColor !== 'transparent') {
+      return linkColor;
+    }
+    return '#2271b1';
+  }
+
+  function isLightColor(cssColor) {
+    var m = cssColor && cssColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+    if (!m) { return false; }
+    var r = parseInt(m[1], 10) / 255;
+    var g = parseInt(m[2], 10) / 255;
+    var b = parseInt(m[3], 10) / 255;
+    var luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance > 0.78;
+  }
+
+  function initGpxMaps() {
+    if (typeof L === 'undefined') { return; }
+    var containers = document.querySelectorAll('.gpx-route-map-area[data-segments]');
+    containers.forEach(function(el) {
+      if (el.dataset.gpxInitialized === '1') {
+        if (el._gpxMap) {
+          el._gpxMap.invalidateSize();
+          if (el._gpxBounds) {
+            el._gpxMap.fitBounds(el._gpxBounds, { padding: [24, 24], maxZoom: 16 });
+          }
+        }
+        return;
+      }
+
+      var raw = el.getAttribute('data-segments');
+      if (!raw) { return; }
+      var segments;
+      try { segments = JSON.parse(raw); } catch (e) { return; }
+      if (!Array.isArray(segments) || segments.length === 0) { return; }
+
+      var allLatLngs = [];
+      segments.forEach(function(seg) {
+        if (!Array.isArray(seg)) { return; }
+        seg.forEach(function(pt) {
+          if (Array.isArray(pt) && pt.length >= 2) {
+            allLatLngs.push([Number(pt[0]), Number(pt[1])]);
+          }
+        });
+      });
+      if (allLatLngs.length === 0) { return; }
+
+      el.dataset.gpxInitialized = '1';
+      var card = el.closest('.gpx-route-card');
+      var accent = resolveCardAccent(card);
+      if (card) {
+        card.style.setProperty('--gpx-accent', accent);
+      }
+
+      el.innerHTML = '';
+      var bounds = L.latLngBounds(allLatLngs);
+      var map = L.map(el, { scrollWheelZoom: false });
+      map.fitBounds(bounds, { padding: [24, 24], maxZoom: 16 });
+      el._gpxMap = map;
+      el._gpxBounds = bounds;
+
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(map);
+
+      var casingColor = isLightColor(accent) ? '#1f2937' : '#ffffff';
+      segments.forEach(function(seg) {
+        if (!Array.isArray(seg) || seg.length === 0) { return; }
+        L.polyline(seg, { color: casingColor, weight: 6, opacity: 0.8 }).addTo(map);
+        L.polyline(seg, { color: accent, weight: 3.5, opacity: 0.95 }).addTo(map);
+      });
+
+      var start = allLatLngs[0];
+      var end = allLatLngs[allLatLngs.length - 1];
+      L.circleMarker(start, { radius: 6, color: '#ffffff', weight: 2, fillColor: '#1e8e3e', fillOpacity: 1 }).bindTooltip('Start').addTo(map);
+      L.circleMarker(end, { radius: 6, color: '#ffffff', weight: 2, fillColor: '#d93025', fillOpacity: 1 }).bindTooltip('Finish').addTo(map);
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initGpxMaps);
+  } else {
+    initGpxMaps();
+  }
+  window.addEventListener('load', initGpxMaps);
+})();
+JS;
+
+    if ( function_exists( 'wp_add_inline_script' ) ) {
+        wp_add_inline_script( 'gpx-leaflet', $init_js );
+    }
+}
+
+/**
+ * Render an inline SVG fallback map of the GPX route path.
  */
 function gpx_form_render_route_svg( $parsed ) {
     if ( empty( $parsed['segments'] ) ) {
@@ -842,7 +1052,7 @@ function gpx_form_render_route_svg( $parsed ) {
             }
             $end_point = array( $sx, $sy );
         }
-        $polylines .= '<polyline fill="none" stroke="#2271b1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $coords ) ) . '" />';
+        $polylines .= '<polyline fill="none" stroke="var(--gpx-accent, #2271b1)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $coords ) ) . '" />';
     }
 
     $markers = '';
@@ -853,13 +1063,9 @@ function gpx_form_render_route_svg( $parsed ) {
         $markers .= '<circle cx="' . esc_attr( $end_point[0] ) . '" cy="' . esc_attr( $end_point[1] ) . '" r="5" fill="#d93025" stroke="#ffffff" stroke-width="2" />';
     }
 
-    $svg  = '<svg class="gpx-route-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX route map" style="width: 100%; height: auto; display: block; background: #f8f9fa; border: 1px solid #e2e4e7; border-radius: 4px;">';
+    $svg  = '<svg class="gpx-route-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX route map" style="width: 100%; height: 100%; display: block; background: transparent;">';
     $svg .= $polylines . $markers;
     $svg .= '</svg>';
-    $svg .= '<div style="font-size: 12px; color: #555; margin-top: 6px; display: flex; gap: 16px;">';
-    $svg .= '<span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#1e8e3e;margin-right:4px;"></span>Start</span>';
-    $svg .= '<span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#d93025;margin-right:4px;"></span>Finish</span>';
-    $svg .= '</div>';
 
     return $svg;
 }
@@ -917,8 +1123,8 @@ function gpx_form_render_elevation_svg( $profile ) {
         $ratio = $i / 4.0;
         $gy    = round( $top + $plot_h - ( $ratio * $plot_h ), 2 );
         $val   = number_format_i18n( $y_min + ( $ratio * ( $y_max - $y_min ) ), 0 ) . ' ft';
-        $grid .= '<line x1="' . $left . '" y1="' . $gy . '" x2="' . ( $width - $right ) . '" y2="' . $gy . '" stroke="#e5e7eb" stroke-width="1" />';
-        $grid .= '<text x="' . ( $left - 6 ) . '" y="' . ( $gy + 4 ) . '" text-anchor="end" font-size="11" fill="#555">' . esc_html( $val ) . '</text>';
+        $grid .= '<line x1="' . $left . '" y1="' . $gy . '" x2="' . ( $width - $right ) . '" y2="' . $gy . '" stroke="currentColor" stroke-opacity="0.15" stroke-width="1" />';
+        $grid .= '<text x="' . ( $left - 6 ) . '" y="' . ( $gy + 4 ) . '" text-anchor="end" font-size="11" fill="currentColor" fill-opacity="0.75">' . esc_html( $val ) . '</text>';
     }
 
     $x_labels = '';
@@ -926,13 +1132,13 @@ function gpx_form_render_elevation_svg( $profile ) {
         $lx        = round( $left + ( $ratio * $plot_w ), 2 );
         $anchor    = $ratio === 0.0 ? 'start' : ( $ratio === 1.0 ? 'end' : 'middle' );
         $dist_lbl  = number_format_i18n( $ratio * $max_dist, 2 ) . ' mi';
-        $x_labels .= '<text x="' . $lx . '" y="' . ( $height - 10 ) . '" text-anchor="' . $anchor . '" font-size="11" fill="#555">' . esc_html( $dist_lbl ) . '</text>';
+        $x_labels .= '<text x="' . $lx . '" y="' . ( $height - 10 ) . '" text-anchor="' . $anchor . '" font-size="11" fill="currentColor" fill-opacity="0.75">' . esc_html( $dist_lbl ) . '</text>';
     }
 
-    $svg  = '<svg class="gpx-elevation-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX elevation profile" style="width: 100%; height: auto; display: block; background: #ffffff; border: 1px solid #e2e4e7; border-radius: 4px;">';
+    $svg  = '<svg class="gpx-elevation-svg" viewBox="0 0 ' . $width . ' ' . $height . '" role="img" aria-label="GPX elevation profile" style="width: 100%; height: auto; display: block; background: transparent; border: 1px solid rgba(128, 128, 128, 0.25); border-radius: 4px;">';
     $svg .= $grid . $x_labels;
-    $svg .= '<polygon fill="rgba(34, 113, 177, 0.18)" points="' . esc_attr( implode( ' ', $area_coords ) ) . '" />';
-    $svg .= '<polyline fill="none" stroke="#2271b1" stroke-width="2" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $line_coords ) ) . '" />';
+    $svg .= '<polygon fill="var(--gpx-accent, #2271b1)" fill-opacity="0.18" points="' . esc_attr( implode( ' ', $area_coords ) ) . '" />';
+    $svg .= '<polyline fill="none" stroke="var(--gpx-accent, #2271b1)" stroke-width="2" stroke-linejoin="round" points="' . esc_attr( implode( ' ', $line_coords ) ) . '" />';
     $svg .= '</svg>';
 
     return $svg;
@@ -975,16 +1181,40 @@ function gpx_form_route_shortcode( $atts ) {
         return '<p>Unable to parse GPX route data.</p>';
     }
 
+    gpx_form_enqueue_route_assets();
+
     $track_title      = ! empty( $row->track_name ) ? $row->track_name : 'Track #' . $row->id;
     $distance_display = gpx_form_format_distance_value( $parsed['total_km'], 'mi' );
     $profile          = gpx_form_extract_elevation_profile( $parsed );
 
+    $map_segments = array();
+    foreach ( $parsed['segments'] as $segment ) {
+        $sampled = gpx_form_downsample_points( $segment, 300 );
+        $coords  = array();
+        foreach ( $sampled as $pt ) {
+            $coords[] = array( round( $pt['lat'], 6 ), round( $pt['lon'], 6 ) );
+        }
+        if ( ! empty( $coords ) ) {
+            $map_segments[] = $coords;
+        }
+    }
+    $map_json = function_exists( 'wp_json_encode' ) ? wp_json_encode( $map_segments ) : json_encode( $map_segments );
+
+    $theme_colors = gpx_form_get_theme_colors();
+    $accent_var   = 'var(--wp--preset--color--primary, var(--wp--preset--color--accent'
+        . ( $theme_colors['accent'] !== '' ? ', ' . $theme_colors['accent'] : '' )
+        . '))';
+    $surface_var  = 'var(--wp--preset--color--base, '
+        . ( $theme_colors['background'] !== '' ? $theme_colors['background'] : 'transparent' )
+        . ')';
+    $card_style   = '--gpx-accent: ' . $accent_var . '; background: ' . $surface_var . '; color: inherit; font-family: inherit; border: 1px solid rgba(128, 128, 128, 0.25); border-radius: 6px; padding: 16px; margin: 20px 0;';
+
     ob_start();
     ?>
-    <div class="gpx-route-card" style="border: 1px solid #ddd; border-radius: 6px; padding: 16px; margin: 20px 0; background: #fff;">
-        <div class="gpx-route-header" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 14px; border-bottom: 1px solid #eee; padding-bottom: 10px;">
-            <h3 class="gpx-route-title" style="margin: 0;"><?php echo esc_html( $track_title ); ?></h3>
-            <div class="gpx-route-stats" style="font-size: 0.95em; color: #444;">
+    <div class="gpx-route-card" style="<?php echo esc_attr( $card_style ); ?>">
+        <div class="gpx-route-header" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 14px; border-bottom: 1px solid rgba(128, 128, 128, 0.2); padding-bottom: 10px;">
+            <h3 class="gpx-route-title" style="margin: 0; color: inherit;"><?php echo esc_html( $track_title ); ?></h3>
+            <div class="gpx-route-stats" style="font-size: 0.95em; color: inherit; opacity: 0.85;">
                 <strong>Distance:</strong> <?php echo esc_html( $distance_display ); ?>
                 <?php if ( $profile !== null ) : ?>
                     &nbsp;|&nbsp; <strong>Elev. Gain:</strong> <?php echo esc_html( number_format_i18n( $profile['gain_ft'], 0 ) . ' ft' ); ?>
@@ -994,7 +1224,15 @@ function gpx_form_route_shortcode( $atts ) {
         </div>
         <div class="gpx-route-map" style="margin-bottom: 16px;">
             <div style="font-weight: 600; margin-bottom: 6px;">Route</div>
-            <?php echo gpx_form_render_route_svg( $parsed ); ?>
+            <div class="gpx-route-map-area" data-segments="<?php echo esc_attr( $map_json ); ?>" style="width: 100%; height: 340px; border-radius: 4px; overflow: hidden; border: 1px solid rgba(128, 128, 128, 0.25); position: relative;">
+                <?php echo gpx_form_render_route_svg( $parsed ); ?>
+            </div>
+            <?php if ( ! empty( $map_segments ) ) : ?>
+                <div style="font-size: 12px; color: inherit; opacity: 0.8; margin-top: 6px; display: flex; gap: 16px;">
+                    <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#1e8e3e;margin-right:4px;"></span>Start</span>
+                    <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#d93025;margin-right:4px;"></span>Finish</span>
+                </div>
+            <?php endif; ?>
         </div>
         <div class="gpx-route-elevation">
             <div style="font-weight: 600; margin-bottom: 6px;">Elevation Profile</div>
@@ -1004,3 +1242,4 @@ function gpx_form_route_shortcode( $atts ) {
     <?php
     return ob_get_clean();
 }
+
