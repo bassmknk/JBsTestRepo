@@ -384,6 +384,12 @@ function gpx_form_admin_page() {
     // Fetch records and attach distances (also sorting by distance if requested)
     $results = $wpdb->get_results( "SELECT * FROM $table_name ORDER BY $orderby_sql $order_sql" );
     $results = gpx_form_prepare_rows( $results, $orderby, $order );
+
+    ob_start();
+    if ( empty( $results ) ) {
+        echo '<p>No submissions found.</p>';
+        return ob_get_clean();
+    }
     ?>
     <div class="wrap">
         <h1 class="wp-heading-inline">GPX Form Submissions</h1>
@@ -448,7 +454,8 @@ function gpx_form_admin_page() {
                             <td>
                                 <a href="<?php echo esc_url( add_query_arg( array( 'gpx_download' => $row->id ), home_url( '/' ) ) ); ?>" class="button button-secondary">Download GPX</a>
                                 <?php
-                                if ( current_user_can( 'manage_options' ) ) {
+                                $can_manage_options = current_user_can( 'manage_options' );
+                                if ( $can_manage_options ) {
                                     echo '<a href="' . esc_url( wp_nonce_url( add_query_arg( array( 'action' => 'delete', 'id' => $row->id ), admin_url( 'admin.php?page=gpx-submissions' ) ) ) . '" class="button button-link-delete" onclick="return confirm(\'Are you sure you want to delete this item?\');">Delete</a>';
                                 }
                                 ?>
@@ -460,6 +467,7 @@ function gpx_form_admin_page() {
         </table>
     </div>
     <?php
+    return ob_get_clean();
 }
 
 /**
